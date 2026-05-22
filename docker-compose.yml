@@ -1,0 +1,68 @@
+services:
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    ports:
+      - "5173:5173"
+    volumes:
+      - ./frontend/src:/app/src
+      - ./frontend/public:/app/public
+    environment:
+      - VITE_API_URL=http://localhost:8080
+    depends_on:
+      - api
+    networks:
+      - megaprofile-network
+
+  api:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    ports:
+      - "8080:8080"
+    env_file:
+      - .env
+    environment:
+      - STEAM_API_KEY=${STEAM_API_KEY}
+      - DISCORD_CLIENT_ID=${DISCORD_CLIENT_ID:-}
+      - DISCORD_CLIENT_SECRET=${DISCORD_CLIENT_SECRET:-}
+      - BASE_URL=${BASE_URL:-http://localhost:5173}
+      - JWT_SECRET=${JWT_SECRET:-your_jwt_secret_here_change_in_production}
+      - REDIS_URL=redis:6379
+      - DATABASE_URL=postgres://postgres:postgres@postgres:5432/megaprofile?sslmode=disable
+    depends_on:
+      - redis
+      - postgres
+    networks:
+      - megaprofile-network
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    networks:
+      - megaprofile-network
+
+  postgres:
+    image: postgres:15-alpine
+    ports:
+      - "5432:5432"
+    environment:
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=postgres
+      - POSTGRES_DB=megaprofile
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - megaprofile-network
+
+volumes:
+  redis_data:
+  postgres_data:
+
+networks:
+  megaprofile-network:
+    driver: bridge

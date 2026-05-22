@@ -1,0 +1,462 @@
+package handlers
+
+import (
+	"encoding/json"
+	"fmt"
+	"megaprofile/internal/auth"
+	"megaprofile/internal/steam"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/gofiber/fiber/v2"
+)
+
+type AuthHandler struct {
+	authService *auth.AuthService
+	steamClient *steam.Client
+}
+
+type SteamAuthParams struct {
+	OpenIDURL string `json:"openid_url"`
+}
+
+type DiscordAuthParams struct {
+	Code  string `json:"code"`
+	State string `json:"state"`
+}
+
+type AuthResponse struct {
+	Token      string      `json:"token"`
+	User       interface{} `json:"user"`
+	Profile    interface{} `json:"profile,omitempty"`
+}
+
+func NewAuthHandler(authService *auth.AuthService, steamClient *steam.Client) *AuthHandler {
+	return &AuthHandler{
+		authService: authService,
+		steamClient: steamClient,
+	}
+}
+
+func (h *AuthHandler) RegisterRoutes(router fiber.Router) {
+	auth := router.Group("/auth")
+	
+	// Steam OAuth
+	auth.Get("/steam", h.SteamLogin)
+	auth.Post("/steam/callback", h.SteamCallback)
+	
+	// Discord OAuth
+	auth.Get("/discord", h.DiscordLogin)
+	auth.Post("/discord/callback", h.DiscordCallback)
+	
+	// User management
+	auth.Get("/me", h.GetCurrentUser)
+	auth.Post("/logout", h.Logout)
+}
+
+func (h *AuthHandler) SteamLogin(c *fiber.Ctx) error {
+	// Steam OpenID configuration - use frontend URL for return
+	baseURL := os.Getenv("BASE_URL")
+	if baseURL == "" {
+		baseURL = "http://localhost:5173"
+	}
+	
+	returnURL := fmt.Sprintf("%s/auth/steam/callback", baseURL)
+
+	// Steam OpenID endpoint
+	steamOpenID := "https://steamcommunity.com/openid/login"
+	
+	params := url.Values{}
+	params.Add("openid.claimed_id", "http://specs.openid.net/auth/2.0/identifier_select")
+	params.Add("openid.identity", "http://specs.openid.net/auth/2.0/identifier_select")
+	params.Add("openid.mode", "checkid_setup")
+	params.Add("openid.ns", "http://specs.openid.net/auth/2.0")
+	params.Add("openid.realm", baseURL)
+	params.Add("openid.return_to", returnURL)
+
+	authURL := fmt.Sprintf("%s?%s", steamOpenID, params.Encode())
+
+	return c.JSON(fiber.Map{
+		"auth_url": authURL,
+		"message":  "Navigate to this URL to authenticate with Steam",
+	})
+}
+
+func (h *AuthHandler) SteamCallback(c *fiber.Ctx) error {
+	// Try to get steamid from POST body first
+	var bodyParams struct {
+		SteamID string `json:"steamid"`
+	}
+	
+	steamID := ""
+	
+	// Try parsing body
+	bodyErr := c.BodyParser(&bodyParams)
+	if bodyErr == nil && bodyParams.SteamID != "" {
+		steamID = bodyParams.SteamID
+		fmt.Printf("Steam ID from body: %s\n", steamID)
+	} else if bodyErr != nil {
+		fmt.Printf("Body parse error: %v\n", bodyErr)
+	}
+	
+	// Fallback to query parameter
+	if steamID == "" {
+		steamID = c.Query("steamid")
+		if steamID != "" {
+			fmt.Printf("Steam ID from query: %s\n", steamID)
+		}
+	}
+	
+	// Extract from OpenID identity if still not found
+	if steamID == "" {
+		openidIdentity := c.Query("openid.identity")
+		if openidIdentity != "" {
+			// Extract Steam ID from identity URL
+			// Format: https://steamcommunity.com/openid/id/76561198000000000
+			if len(openidIdentity) > 44 {
+				steamID = openidIdentity[44:]
+				fmt.Printf("Steam ID from OpenID: %s\n", steamID)
+			}
+		}
+	}
+
+	if steamID == "" {
+		fmt.Printf("Failed to extract Steam ID from any source\n")
+		return c.Status(400).JSON(fiber.Map{
+			"error": "Failed to extract Steam ID",
+			"details": "No steamid found in body, query parameters, or OpenID response",
+		})
+	}
+	
+	fmt.Printf("Processing Steam callback for ID: %s\n", steamID)
+
+	// Check if Steam API key is configured
+	steamAPIKey := os.Getenv("STEAM_API_KEY")
+	if steamAPIKey == "" {
+		return c.Status(500).JSON(fiber.Map{
+			"error": "Steam API key not configured",
+			"details": "STEAM_API_KEY environment variable is not set. Get your API key from https://steamcommunity.com/dev/apikey",
+		})
+	}
+
+	// Get Steam profile data
+	profile, err := h.steamClient.GetProfile(c.Context(), steamID)
+	if err != nil {
+		fmt.Printf("Failed to fetch Steam profile for %s: %v\n", steamID, err)
+		return c.Status(500).JSON(fiber.Map{
+			"error": "Failed to fetch Steam profile",
+			"details": err.Error(),
+			"steamid": steamID,
+		})
+	}
+
+	// Convert to map for auth service
+	steamData := map[string]interface{}{
+		"steamid":       profile.Summary.SteamID,
+		"personaname":   profile.Summary.PersonaName,
+		"avatarfull":    profile.Summary.AvatarFull,
+		"level":         profile.Level,
+		"loccountrycode": profile.Summary.LocCountryCode,
+	}
+
+	// Get or create user
+	user, err := h.authService.GetOrCreateUserFromSteam(steamID, steamData)
+	if err != nil {
+		return c.Status(500).JSON(fiber.Map{"error": "Failed to create/update user"})
+	}
+
+	// Generate JWT token
+	token, err := h.authService.GenerateJWT(user)
+	if err != nil {
+		return c.Status(500).JSON(fiber.Map{"error": "Failed to generate token"})
+	}
+
+	// Create auth session
+	h.authService.CreateAuthSession(user.ID, "steam", token)
+
+	// Set cookie
+	c.Cookie(&fiber.Cookie{
+		Name:     "auth_token",
+		Value:    token,
+		Expires:  time.Now().Add(24 * time.Hour),
+		HTTPOnly: true,
+		SameSite: "lax",
+	})
+
+	return c.JSON(AuthResponse{
+		Token:   token,
+		User:    user,
+		Profile: profile,
+	})
+}
+
+func (h *AuthHandler) DiscordLogin(c *fiber.Ctx) error {
+	clientID := os.Getenv("DISCORD_CLIENT_ID")
+	if clientID == "" {
+		// Return an error message explaining Discord OAuth setup
+		return c.Status(400).JSON(fiber.Map{
+			"error": "Discord OAuth not configured",
+			"message": "Discord authentication requires proper setup. Please configure DISCORD_CLIENT_ID and DISCORD_CLIENT_SECRET environment variables.",
+			"instructions": map[string]string{
+				"1": "Go to https://discord.com/developers/applications",
+				"2": "Create a new application or select existing one",
+				"3": "Go to OAuth2 -> General",
+				"4": "Add redirect URI: http://localhost:5173/auth/discord/callback",
+				"5": "Copy Client ID and Client Secret to environment variables",
+				"env_vars": "DISCORD_CLIENT_ID=your_client_id_here\nDISCORD_CLIENT_SECRET=your_client_secret_here",
+			},
+		})
+	}
+
+	baseURL := os.Getenv("BASE_URL")
+	if baseURL == "" {
+		baseURL = "http://localhost:5173"
+	}
+	
+	redirectURI := fmt.Sprintf("%s/auth/discord/callback", baseURL)
+
+	// Discord OAuth2 URL with valid scopes only
+	// Valid scopes: identify, email, connections, guilds, guilds.members.read
+	authURL := fmt.Sprintf(
+		"https://discord.com/api/oauth2/authorize?client_id=%s&redirect_uri=%s&response_type=code&scope=%s",
+		clientID,
+		url.QueryEscape(redirectURI),
+		url.QueryEscape("identify email connections guilds"),
+	)
+
+	return c.JSON(fiber.Map{
+		"auth_url": authURL,
+		"message":  "Navigate to this URL to authenticate with Discord",
+	})
+}
+
+func (h *AuthHandler) DiscordCallback(c *fiber.Ctx) error {
+	var params DiscordAuthParams
+	if err := c.BodyParser(&params); err != nil {
+		return c.Status(400).JSON(fiber.Map{"error": "Invalid request body"})
+	}
+
+	if params.Code == "" {
+		return c.Status(400).JSON(fiber.Map{"error": "Authorization code is required"})
+	}
+
+	// Exchange code for access token
+	clientID := os.Getenv("DISCORD_CLIENT_ID")
+	clientSecret := os.Getenv("DISCORD_CLIENT_SECRET")
+	baseURL := os.Getenv("BASE_URL")
+	if baseURL == "" {
+		baseURL = "http://localhost:5173"
+	}
+	redirectURI := fmt.Sprintf("%s/auth/discord/callback", baseURL)
+
+	// Get access token using correct Discord API endpoint with HTTP Basic Auth
+	tokenData := url.Values{}
+	tokenData.Set("grant_type", "authorization_code")
+	tokenData.Set("code", params.Code)
+	tokenData.Set("redirect_uri", redirectURI)
+
+	req, err := http.NewRequest("POST", "https://discord.com/api/v10/oauth2/token", strings.NewReader(tokenData.Encode()))
+	if err != nil {
+		return c.Status(500).JSON(fiber.Map{"error": "Failed to create token request"})
+	}
+	
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.SetBasicAuth(clientID, clientSecret)
+
+	client := &http.Client{Timeout: 10 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return c.Status(500).JSON(fiber.Map{"error": "Failed to exchange code for token", "details": err.Error()})
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		// Try to read error response
+		var errorResp map[string]interface{}
+		json.NewDecoder(resp.Body).Decode(&errorResp)
+		return c.Status(resp.StatusCode).JSON(fiber.Map{
+			"error": "Discord token exchange failed",
+			"status": resp.StatusCode,
+			"details": errorResp,
+		})
+	}
+
+	var tokenResp struct {
+		AccessToken  string `json:"access_token"`
+		TokenType    string `json:"token_type"`
+		ExpiresIn    int    `json:"expires_in"`
+		RefreshToken string `json:"refresh_token"`
+		Scope        string `json:"scope"`
+	}
+
+	if err := json.NewDecoder(resp.Body).Decode(&tokenResp); err != nil {
+		return c.Status(500).JSON(fiber.Map{"error": "Failed to parse token response"})
+	}
+
+	// Get user data
+	req, _ = http.NewRequest("GET", "https://discord.com/api/users/@me", nil)
+	req.Header.Set("Authorization", "Bearer "+tokenResp.AccessToken)
+	
+	userResp, err := client.Do(req)
+	if err != nil {
+		return c.Status(500).JSON(fiber.Map{"error": "Failed to fetch Discord user data"})
+	}
+	defer userResp.Body.Close()
+
+	var discordUser struct {
+		ID            string `json:"id"`
+		Username      string `json:"username"`
+		Discriminator string `json:"discriminator"`
+		Avatar        string `json:"avatar"`
+		Email         string `json:"email"`
+		Verified      bool   `json:"verified"`
+	}
+
+	if err := json.NewDecoder(userResp.Body).Decode(&discordUser); err != nil {
+		return c.Status(500).JSON(fiber.Map{"error": "Failed to parse Discord user data"})
+	}
+
+	// Get user guilds
+	guildsReq, _ := http.NewRequest("GET", "https://discord.com/api/users/@me/guilds", nil)
+	guildsReq.Header.Set("Authorization", "Bearer "+tokenResp.AccessToken)
+	
+	guildsResp, err := client.Do(guildsReq)
+	if err != nil {
+		return c.Status(500).JSON(fiber.Map{"error": "Failed to fetch Discord guilds"})
+	}
+	defer guildsResp.Body.Close()
+
+	var guilds []interface{}
+	json.NewDecoder(guildsResp.Body).Decode(&guilds)
+
+	// Get user connections (if connections scope is granted)
+	var connections []interface{}
+	connectionsReq, _ := http.NewRequest("GET", "https://discord.com/api/users/@me/connections", nil)
+	connectionsReq.Header.Set("Authorization", "Bearer "+tokenResp.AccessToken)
+	
+	connectionsResp, err := client.Do(connectionsReq)
+	if err == nil && connectionsResp.StatusCode == http.StatusOK {
+		defer connectionsResp.Body.Close()
+		json.NewDecoder(connectionsResp.Body).Decode(&connections)
+	}
+
+	// Get user profile with additional data
+	var userProfile struct {
+		ID                string `json:"id"`
+		Username          string `json:"username"`
+		Discriminator     string `json:"discriminator"`
+		GlobalName       string `json:"global_name"`
+		Avatar            string `json:"avatar"`
+		AvatarDecoration  string `json:"avatar_decoration"`
+		Banner            string `json:"banner"`
+		BannerColor       int    `json:"banner_color"`
+		AccentColor       int    `json:"accent_color"`
+		Email             string `json:"email"`
+		Verified          bool   `json:"verified"`
+		PremiumType       int    `json:"premium_type"`
+		PublicFlags       int    `json:"public_flags"`
+		Flags             int    `json:"flags"`
+	}
+
+	// Re-fetch user data with additional fields
+	userReq2, _ := http.NewRequest("GET", "https://discord.com/api/users/@me", nil)
+	userReq2.Header.Set("Authorization", "Bearer "+tokenResp.AccessToken)
+	
+	userResp2, err := client.Do(userReq2)
+	if err == nil && userResp2.StatusCode == http.StatusOK {
+		defer userResp2.Body.Close()
+		json.NewDecoder(userResp2.Body).Decode(&userProfile)
+		// Use the enhanced profile data
+		discordUser.ID = userProfile.ID
+		discordUser.Username = userProfile.Username
+		discordUser.Discriminator = userProfile.Discriminator
+		discordUser.Avatar = userProfile.Avatar
+		discordUser.Email = userProfile.Email
+		discordUser.Verified = userProfile.Verified
+	}
+
+	// Convert to map for auth service with enhanced data
+	discordData := map[string]interface{}{
+		"id":                discordUser.ID,
+		"username":          discordUser.Username,
+		"discriminator":     discordUser.Discriminator,
+		"global_name":       userProfile.GlobalName,
+		"avatar":            discordUser.Avatar,
+		"avatar_decoration": userProfile.AvatarDecoration,
+		"banner":            userProfile.Banner,
+		"banner_color":      userProfile.BannerColor,
+		"accent_color":      userProfile.AccentColor,
+		"email":             discordUser.Email,
+		"verified":          discordUser.Verified,
+		"premium_type":      userProfile.PremiumType,
+		"public_flags":      userProfile.PublicFlags,
+		"flags":             userProfile.Flags,
+		"guilds":            guilds,
+		"connections":       connections,
+		"scopes":            tokenResp.Scope,
+	}
+
+	// Get or create user
+	user, err := h.authService.GetOrCreateUserFromDiscord(discordUser.ID, discordData)
+	if err != nil {
+		return c.Status(500).JSON(fiber.Map{"error": "Failed to create/update user"})
+	}
+
+	// Generate JWT token
+	token, err := h.authService.GenerateJWT(user)
+	if err != nil {
+		return c.Status(500).JSON(fiber.Map{"error": "Failed to generate token"})
+	}
+
+	// Create auth session
+	h.authService.CreateAuthSession(user.ID, "discord", token)
+
+	// Set cookie
+	c.Cookie(&fiber.Cookie{
+		Name:     "auth_token",
+		Value:    token,
+		Expires:  time.Now().Add(24 * time.Hour),
+		HTTPOnly: true,
+		SameSite: "lax",
+	})
+
+	return c.JSON(AuthResponse{
+		Token: token,
+		User:  user,
+		Profile: map[string]interface{}{
+			"discord": discordData,
+		},
+	})
+}
+
+func (h *AuthHandler) GetCurrentUser(c *fiber.Ctx) error {
+	userID := c.Locals("user_id")
+	if userID == nil {
+		return c.Status(401).JSON(fiber.Map{"error": "Not authenticated"})
+	}
+
+	// This would typically fetch from database
+	// For now, return basic user info from JWT claims
+	return c.JSON(fiber.Map{
+		"user_id":    userID,
+		"email":      c.Locals("email"),
+		"steam_id":   c.Locals("steam_id"),
+		"discord_id": c.Locals("discord_id"),
+	})
+}
+
+func (h *AuthHandler) Logout(c *fiber.Ctx) error {
+	// Clear cookie
+	c.Cookie(&fiber.Cookie{
+		Name:     "auth_token",
+		Value:    "",
+		Expires:  time.Now().Add(-time.Hour),
+		HTTPOnly: true,
+		SameSite: "lax",
+	})
+
+	return c.JSON(fiber.Map{"message": "Logged out successfully"})
+}

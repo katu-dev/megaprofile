@@ -1,0 +1,23 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  body {
+    @apply antialiased;
+  }
+}
+
+@layer components {
+  .steam-card {
+    @apply bg-steam-dark rounded-lg p-4 border border-steam-gray;
+  }
+  
+  .text-discord-blue {
+    color: #5865F2;
+  }
+  
+  .bg-discord-blue {
+    background-color: #5865F2;
+  }
+}
