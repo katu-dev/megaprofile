@@ -2,9 +2,53 @@
 @tailwind components;
 @tailwind utilities;
 
+/* ── Light theme (default) ───────────────────────────────────────── */
+:root {
+  --color-bg-base:      240 242 247;   /* #f0f2f7 — page background   */
+  --color-bg-surface:   255 255 255;   /* #ffffff — panel/sidebar      */
+  --color-bg-elevated:  248 249 252;   /* #f8f9fc — hover / raised     */
+  --color-bg-card:      255 255 255;   /* #ffffff — card fill          */
+
+  --color-border-subtle: 226 228 235;  /* #e2e4eb */
+  --color-border:        210 213 222;  /* #d2d5de */
+  --color-border-strong: 180 184 197;  /* #b4b8c5 */
+
+  --color-text-primary:   15  17  22;  /* #0f1116 */
+  --color-text-secondary: 75  80  99;  /* #4b5063 */
+  --color-text-muted:    130 135 153;  /* #828799 */
+  --color-text-disabled: 180 184 197;  /* #b4b8c5 */
+
+  --color-accent:       88 101 242;    /* #5865F2 — indigo/violet      */
+  --color-accent-muted: 88 101 242;
+}
+
+/* ── Dark theme ──────────────────────────────────────────────────── */
+.dark {
+  --color-bg-base:       10  13  20;   /* #0a0d14 — page background    */
+  --color-bg-surface:    15  20  30;   /* #0f141e — panel/sidebar      */
+  --color-bg-elevated:   20  27  42;   /* #141b2a — hover / raised     */
+  --color-bg-card:       15  20  30;   /* #0f141e — card fill          */
+
+  --color-border-subtle:  255 255 255; /* used at /5  opacity          */
+  --color-border:         255 255 255; /* used at /10 opacity          */
+  --color-border-strong:  255 255 255; /* used at /20 opacity          */
+
+  --color-text-primary:   255 255 255; /* #ffffff                      */
+  --color-text-secondary: 200 205 220; /* #c8cddc                      */
+  --color-text-muted:     140 148 170; /* #8c94aa                      */
+  --color-text-disabled:   80  88 110; /* #50586e                      */
+
+  --color-accent:        139  92 246;  /* #8b5cf6 — violet             */
+  --color-accent-muted:   88 101 242;  /* #5865F2                      */
+}
+
 @layer base {
+  html {
+    @apply dark; /* default to dark theme — remove to default to light */
+  }
+
   body {
-    @apply antialiased;
+    @apply antialiased bg-bg-base text-text-primary transition-colors duration-200;
   }
 }
 
@@ -12,12 +56,61 @@
   .steam-card {
     @apply bg-steam-dark rounded-lg p-4 border border-steam-gray;
   }
-  
+
   .text-discord-blue {
     color: #5865F2;
   }
-  
+
   .bg-discord-blue {
     background-color: #5865F2;
+  }
+
+  /* Reusable glassmorphism card using semantic tokens */
+  .glass-card {
+    @apply rounded-2xl p-5 bg-bg-card/70 border border-border/10 backdrop-blur-card;
+  }
+
+  /* Profile page platform cards */
+  .profile-card {
+    background: rgb(var(--color-bg-card) / 0.7);
+    border: 1px solid rgb(var(--color-border-subtle) / 0.3);
+    backdrop-filter: blur(12px);
+  }
+
+  /* Profile hero banner */
+  .profile-hero {
+    background: linear-gradient(
+      135deg,
+      rgb(var(--color-accent) / 0.08) 0%,
+      rgb(var(--color-bg-surface) / 0.97) 50%,
+      rgb(var(--color-accent-muted) / 0.06) 100%
+    );
+    border: 1px solid rgb(var(--color-border-subtle) / 0.4);
+  }
+
+  /* Inline status / avatar badge */
+  .profile-badge {
+    background: rgb(var(--color-bg-base) / 0.95);
+    border: 1px solid rgb(var(--color-border) / 0.3);
+    backdrop-filter: blur(8px);
+  }
+
+  /* Stat pill (country, games count, etc.) */
+  .stat-pill {
+    background: rgb(var(--color-bg-elevated) / 0.6);
+    border: 1px solid rgb(var(--color-border-subtle) / 0.4);
+  }
+
+  /* Card inner item row (brawler, repo, agent, etc.) */
+  .card-item {
+    background: rgb(var(--color-bg-elevated) / 0.5);
+    border: 1px solid rgb(var(--color-border-subtle) / 0.2);
+  }
+
+  /* Heatmap card */
+  .heatmap-card {
+    background: rgb(var(--color-bg-card) / 0.7);
+    border: 1px solid rgb(var(--color-border-subtle) / 0.3);
+    backdrop-filter: blur(12px);
   }
 }
